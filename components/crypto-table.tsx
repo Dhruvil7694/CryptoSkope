@@ -11,11 +11,13 @@ import {
   TableHeader, 
   TableRow 
 } from "@/components/ui/table"
-import { ArrowUpIcon, ArrowDownIcon, ArrowUpDownIcon } from "lucide-react"
+import { ArrowUpIcon, ArrowDownIcon, ArrowUpDownIcon, BrainCircuit } from "lucide-react"
 import Image from "next/image"
 import { Button } from "./ui/button"
 import { useAutoRefresh } from "@/hooks/useAutoRefresh"
 import { CoinDetailsDrawer } from "./coin-details-drawer"
+
+const AI_SUPPORTED_SYMBOLS = new Set(["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "DOT", "AVAX", "LINK", "THETA", "TDROP"])
 
 type SortField = 'name' | 'price' | 'marketCap' | 'volume' | 'priceChange.24h' | null
 type SortDirection = 'asc' | 'desc'
@@ -226,7 +228,12 @@ export function CryptoTable() {
                         />
                       </div>
                       <div>
-                        <div className="font-medium">{crypto.name}</div>
+                        <div className="font-medium flex items-center gap-1.5">
+                          {crypto.name}
+                          {AI_SUPPORTED_SYMBOLS.has(crypto.symbol) && (
+                            <BrainCircuit className="h-3.5 w-3.5 text-primary" />
+                          )}
+                        </div>
                         <div className="text-xs text-muted-foreground">{crypto.symbol}</div>
                       </div>
                     </div>

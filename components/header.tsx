@@ -2,14 +2,15 @@
 
 import { ThemeToggle } from "./theme-toggle"
 import { Button } from "./ui/button"
-import { 
-  BarChart3Icon, 
-  BellIcon, 
-  BookmarkIcon, 
-  GlobeIcon, 
-  LayoutGridIcon, 
-  Search, 
-  UserRoundIcon, 
+import {
+  BarChart3Icon,
+  BellIcon,
+  BookmarkIcon,
+  BrainCircuit,
+  GlobeIcon,
+  LayoutGridIcon,
+  Search,
+  UserRoundIcon,
   WalletIcon,
   LogOutIcon,
   GithubIcon,
@@ -118,6 +119,10 @@ export function Header() {
             </a>
             <a href="/news" className="text-sm font-medium transition-colors text-muted-foreground hover:text-primary">
               News
+            </a>
+            <a href="/ai" className="text-sm font-medium transition-colors text-muted-foreground hover:text-primary flex items-center gap-1.5">
+              <BrainCircuit className="h-4 w-4" />
+              AI Predictions
             </a>
           </div>
         </nav>

@@ -5,3 +5,6 @@ requests
 pandas
 web3
 scikit-learn
+beautifulsoup4
+httpx
+cachetools

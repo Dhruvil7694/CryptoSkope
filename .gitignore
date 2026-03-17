@@ -34,3 +34,15 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Python
+python_service/__pycache__/
+python_service/venv/
+*.pyc
+__pycache__/
+
+# ML artifacts — only keep latest model, exclude old versions
+python_service/models/crypto_model_v[1-4]*.pkl
+
+# Runtime data
+python_service/predictions.db
