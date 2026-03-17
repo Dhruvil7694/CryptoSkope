@@ -1,12 +1,36 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import { fearGreedData } from "@/lib/mockData"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { fearGreedData, FearGreedData } from "@/lib/mockData"
+import { useAutoRefresh } from "@/hooks/useAutoRefresh"
+
+const fetchFearGreed = async (): Promise<FearGreedData> => {
+  const res = await fetch("/api/fear-greed", {
+    headers: {
+      Accept: "application/json",
+    },
+    next: { revalidate: 600 },
+  })
+
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null)
+    throw new Error(errorData?.error || `Failed to fetch Fear & Greed index: ${res.status} ${res.statusText}`)
+  }
+
+  const data = await res.json()
+
+  return {
+    value: data.value,
+    classification: data.classification,
+    timestamp: new Date(data.timestamp).toISOString(),
+  }
+}
 
 export function GaugeChart() {
   const [mounted, setMounted] = useState(false)
-  
+  const { data, loading, error } = useAutoRefresh(fetchFearGreed, 600000)
+
   useEffect(() => {
     setMounted(true)
   }, [])
@@ -15,55 +39,70 @@ export function GaugeChart() {
     return null
   }
 
-  const { value, classification } = fearGreedData
+  const currentData = data ?? fearGreedData
+  const { value, classification, timestamp } = currentData
   const rotation = (value / 100) * 180
-  
-  let gradientColor = "bg-gradient-to-r from-red-500 via-yellow-400 to-green-500"
+
+  const sweep = (value / 100) * 360
+
+  let gradientColor = "from-red-500 via-yellow-400 to-green-500"
   let classColor = "text-yellow-500"
-  
+  let ringColor = "#22c55e"
+
   if (classification === "Extreme Fear") {
     classColor = "text-red-600"
+    ringColor = "#ef4444"
   } else if (classification === "Fear") {
     classColor = "text-orange-500"
+    ringColor = "#f97316"
   } else if (classification === "Neutral") {
     classColor = "text-yellow-500"
+    ringColor = "#facc15"
   } else if (classification === "Greed") {
     classColor = "text-lime-500"
+    ringColor = "#22c55e"
   } else if (classification === "Extreme Greed") {
     classColor = "text-green-600"
+    ringColor = "#16a34a"
   }
 
   return (
     <Card>
       <CardHeader className="pb-2">
-        <CardTitle className="text-lg font-medium">Fear & Greed Index</CardTitle>
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-sm font-medium">Fear &amp; Greed Index</CardTitle>
+          <span className={`text-[11px] px-2 py-0.5 rounded-full bg-muted/70 ${classColor}`}>
+            {error ? "Fallback" : classification}
+          </span>
+        </div>
       </CardHeader>
-      <CardContent>
-        <div className="flex flex-col items-center">
-          <div className="relative w-40 h-24">
-            <div className={`absolute top-0 left-0 right-0 h-40 rounded-t-full overflow-hidden ${gradientColor}`}></div>
-            <div className="absolute top-0 left-0 right-0 bottom-0 rounded-t-full bg-card"></div>
-            <div className="absolute top-0 left-0 right-0 h-20 rounded-t-full"></div>
-            
-            {/* Needle */}
-            <div 
-              className="absolute top-20 left-1/2 w-1 h-20 bg-primary origin-bottom transform -translate-x-1/2"
-              style={{ transform: `translateX(-50%) rotate(${rotation - 90}deg)` }}
-            ></div>
-            
-            {/* Center point */}
-            <div className="absolute top-20 left-1/2 w-3 h-3 bg-primary rounded-full transform -translate-x-1/2 -translate-y-1/2"></div>
-            
-            {/* Labels */}
-            <div className="absolute top-6 left-2 text-[10px] text-red-600 font-semibold">Extreme<br/>Fear</div>
-            <div className="absolute top-6 right-2 text-[10px] text-green-600 font-semibold">Extreme<br/>Greed</div>
+      <CardContent className="pt-1">
+        <div className="flex items-center justify-between gap-4">
+          {/* Left text block */}
+          <div className="flex-1 space-y-1">
+            <div className="text-xs text-muted-foreground">Market sentiment</div>
+            <div className="text-2xl font-semibold">
+              {loading && !data ? "…" : value}
+            </div>
+            <div className="text-[11px] text-muted-foreground">
+              Updated {new Date(timestamp).toLocaleTimeString()}
+            </div>
           </div>
-          
-          <div className="mt-6 text-center">
-            <div className="text-3xl font-bold">{value}</div>
-            <div className={`text-sm font-semibold mt-1 ${classColor}`}>{classification}</div>
-            <div className="text-xs text-muted-foreground mt-1">
-              Updated: {new Date(fearGreedData.timestamp).toLocaleDateString()}
+
+          {/* Right circular gauge */}
+          <div className="flex-shrink-0">
+            <div className="relative w-24 h-24">
+              {/* Donut background using conic gradient */}
+              <div
+                className="w-full h-full rounded-full"
+                style={{
+                  backgroundImage: `conic-gradient(${ringColor} ${sweep}deg, #1f2937 ${sweep}deg 360deg)`,
+                }}
+              />
+              {/* Inner cut-out */}
+              <div className="absolute inset-2 rounded-full bg-background flex items-center justify-center">
+                <span className="text-sm font-semibold">{value}</span>
+              </div>
             </div>
           </div>
         </div>

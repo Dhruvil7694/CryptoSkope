@@ -1,19 +1,42 @@
 'use client'
 
-import { formatCompactNumber, formatPercentage, marketStats } from "@/lib/mockData"
+import { formatCompactNumber, formatPercentage, marketStats, fearGreedData, FearGreedData } from "@/lib/mockData"
 import { PieChart, Pie, Cell, ResponsiveContainer, Legend, Tooltip } from "recharts"
+import { useAutoRefresh } from "@/hooks/useAutoRefresh"
 
 const PIE_COLORS = ["#F7931A", "#627EEA", "#8884d8"] // BTC orange, ETH blue, Others purple
 
+const fetchFearGreed = async (): Promise<FearGreedData> => {
+  const res = await fetch("/api/fear-greed", {
+    headers: { Accept: "application/json" },
+    next: { revalidate: 600 },
+  })
+
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => null)
+    throw new Error(errorData?.error || `Failed to fetch Fear & Greed index: ${res.status} ${res.statusText}`)
+  }
+
+  const data = await res.json()
+
+  return {
+    value: data.value,
+    classification: data.classification,
+    timestamp: new Date(data.timestamp).toISOString(),
+  }
+}
+
 export function MarketStats() {
+  const { data: fgData } = useAutoRefresh(fetchFearGreed, 600000)
+  const currentFg = fgData ?? fearGreedData
   const marketDistributionData = [
     { name: "BTC", value: marketStats.btcDominance },
     { name: "ETH", value: marketStats.ethDominance },
     { name: "Others", value: 100 - marketStats.btcDominance - marketStats.ethDominance }
   ]
 
-  const fearGreedIndex = 62; // Mock value (0-100)
-  let fgLabel = "Neutral";
+  const fearGreedIndex = currentFg.value;
+  let fgLabel = currentFg.classification;
   let fgColor = "bg-yellow-400";
   if (fearGreedIndex < 25) { fgLabel = "Extreme Fear"; fgColor = "bg-red-500"; }
   else if (fearGreedIndex < 50) { fgLabel = "Fear"; fgColor = "bg-orange-400"; }
@@ -49,11 +72,11 @@ export function MarketStats() {
         <div className="space-y-3">
           <div className="flex justify-between">
             <span className="text-muted-foreground">Active Cryptocurrencies</span>
-            <span className="font-medium">{marketStats.totalCryptos.toLocaleString()}</span>
+            <span className="font-medium">{marketStats.totalCryptos.toLocaleString('en-US')}</span>
           </div>
           <div className="flex justify-between">
             <span className="text-muted-foreground">Active Exchanges</span>
-            <span className="font-medium">{marketStats.totalExchanges.toLocaleString()}</span>
+            <span className="font-medium">{marketStats.totalExchanges.toLocaleString('en-US')}</span>
           </div>
         </div>
       </div>

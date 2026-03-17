@@ -7,7 +7,7 @@ import { ArrowUpIcon, ArrowDownIcon } from "lucide-react"
 import Image from "next/image"
 import { useAutoRefresh } from "@/hooks/useAutoRefresh"
 import { CoinDetailsDrawer } from "./coin-details-drawer"
-import { useState } from "react"
+import { useEffect, useState } from "react"
 
 interface TrendingCoinItem {
   id: string;
@@ -79,15 +79,37 @@ const fetchTrendingData = async (): Promise<TrendingCoinItem[]> => {
 export function TrendingCoins() {
   const { data: trendingCoins, loading, error } = useAutoRefresh(fetchTrendingData, 30000);
   const [selectedCoinId, setSelectedCoinId] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (trendingCoins && trendingCoins.length > 0) {
+      setLastUpdated(new Date().toLocaleTimeString());
+    }
+  }, [trendingCoins]);
 
   if (loading && !trendingCoins) {
     return (
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+            <span className="text-[11px] text-muted-foreground">Loading…</span>
+          </div>
         </CardHeader>
-        <CardContent>
-          <div className="p-4 text-center">Loading...</div>
+        <CardContent className="space-y-3">
+          {Array.from({ length: 6 }).map((_, idx) => (
+            <div
+              key={idx}
+              className="flex items-center gap-3 p-2 rounded-md bg-muted/40 animate-pulse"
+            >
+              <div className="w-7 h-7 rounded-full bg-muted/70" />
+              <div className="flex-1 space-y-2">
+                <div className="h-3 w-2/3 rounded bg-muted/70" />
+                <div className="h-2 w-1/2 rounded bg-muted/60" />
+              </div>
+              <div className="w-14 h-3 rounded bg-muted/60" />
+            </div>
+          ))}
         </CardContent>
       </Card>
     );
@@ -97,10 +119,15 @@ export function TrendingCoins() {
     return (
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+          <div className="flex items-center justify-between">
+            <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+            <span className="text-[11px] text-red-500">Error</span>
+          </div>
         </CardHeader>
         <CardContent>
-          <div className="p-4 text-center text-red-500">Error loading data: {error.message}</div>
+          <div className="p-4 text-center text-sm text-red-500">
+            Error loading data: {error.message}. Data will retry automatically.
+          </div>
         </CardContent>
       </Card>
     );
@@ -109,10 +136,20 @@ export function TrendingCoins() {
   return (
     <Card>
       <CardHeader className="pb-2">
-        <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+        <div className="flex items-center justify-between">
+          <CardTitle className="text-lg font-medium">Trending Coins</CardTitle>
+          <div className="flex flex-col items-end">
+            <span className="text-[11px] text-muted-foreground">Scroll to see more</span>
+            {lastUpdated && (
+              <span className="text-[10px] text-muted-foreground/70">
+                Updated {lastUpdated}
+              </span>
+            )}
+          </div>
+        </div>
       </CardHeader>
-      <CardContent>
-        <div className="space-y-4">
+      <CardContent className="max-h-80 md:max-h-96 overflow-y-auto pr-1 [scrollbar-width:none] [-ms-overflow-style:none]">
+        <div className="space-y-3 [&::-webkit-scrollbar]:hidden">
           {trendingCoins?.map((coin) => {
             const isPositive = coin.data.price_change_percentage_24h.usd > 0
             const priceChangeColor = isPositive ? "text-green-500" : "text-red-500"
@@ -121,10 +158,14 @@ export function TrendingCoins() {
             return (
               <div 
                 key={coin.id} 
-                className="flex items-center gap-3 p-2 hover:bg-secondary/50 rounded-md transition-colors cursor-pointer"
+                className="flex items-center gap-3 p-2 hover:bg-secondary/60 active:bg-secondary/80 rounded-lg transition-colors cursor-pointer"
                 onClick={() => setSelectedCoinId(coin.id)}
               >
-                <div className="w-8 h-8 relative shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
+                  <div className="w-7 h-7 rounded-full bg-muted flex items-center justify-center text-[11px] font-semibold text-muted-foreground">
+                    {trendingCoins.indexOf(coin) + 1}
+                  </div>
+                  <div className="w-8 h-8 relative shrink-0">
                   <Image 
                     src={coin.thumb} 
                     alt={coin.name}
@@ -136,6 +177,7 @@ export function TrendingCoins() {
                       target.src = `https://ui-avatars.com/api/?name=${coin.symbol}&background=random`;
                     }}
                   />
+                </div>
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex justify-between">
@@ -153,7 +195,7 @@ export function TrendingCoins() {
                   </div>
                 </div>
                 {coin.data.sparkline && (
-                  <div className="w-20 h-10">
+                  <div className="w-20 h-10 hidden sm:block">
                     <img 
                       src={coin.data.sparkline} 
                       alt={`${coin.name} price chart`}
