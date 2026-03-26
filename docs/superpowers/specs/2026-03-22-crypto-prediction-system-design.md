@@ -159,7 +159,10 @@ CoinGecko is the primary source for structured market data. We use it for:
 | Price change % | 1h, 24h, 7d relative changes | Target variable candidates |
 | Sparkline | 7-day mini price chart | Quick trend features |
 
-**Limitation:** Free tier allows ~30 calls/minute. We handle this with request queuing and exponential backoff.
+**Rate limits:** Free tier allows 10–30 calls/minute depending on endpoint (OHLC history endpoints are more restricted than market data endpoints). We handle this with:
+- Request queuing: all CoinGecko calls go through a shared async rate-limiter set to 8 calls/minute (conservative)
+- Exponential backoff: on 429 response, retry after 2s, 4s, 8s, 16s (max 4 retries)
+- After 4 retries: return partial data with `"COINGECKO_RATE_LIMITED"` flag rather than failing the request
 
 ### Data Source 2: Binance Public WebSocket (Free, No Key Required)
 
@@ -184,12 +187,19 @@ CryptoPanic aggregates crypto news from hundreds of sources and provides:
 
 We convert this into a **rolling sentiment score** per coin per time window.
 
-### Data Source 4: Public Blockchain RPC (Free)
+### Data Source 4: Public Blockchain RPC (Free, No API Key)
 
-For on-chain metrics we query public Ethereum/BSC/Theta RPC endpoints:
-- Wallet balance lookups
-- Transaction counts (activity proxy)
-- Gas price trends (demand proxy for Ethereum ecosystem)
+For on-chain metrics and wallet balances we query public RPC endpoints — no registration or API key required:
+
+| Chain | Free Public RPC URL | Chain ID |
+|---|---|---|
+| Ethereum | `https://eth.llamarpc.com` | 1 |
+| Ethereum (backup) | `https://rpc.ankr.com/eth` | 1 |
+| BSC | `https://bsc-dataseed.binance.org` | 56 |
+| Theta | `https://eth-rpc-api.thetatoken.org/rpc` | 361 |
+| Theta Testnet | `https://eth-rpc-api-testnet.thetatoken.org/rpc` | 365 |
+
+**Failure handling:** If a chain's RPC is unreachable (timeout 5s), the balance for that chain is returned as `null` with a `"chain_unavailable"` flag. The endpoint always returns HTTP 200 with a partial result rather than failing entirely — the caller knows which chains succeeded via the `flags` field in the response.
 
 ---
 
@@ -435,7 +445,7 @@ Feast is an open-source feature store. It manages two stores:
 
 **Online Store (Redis)** — used during prediction serving
 - Contains only the most recent feature values for each coin
-- Updated every minute from the streaming pipeline
+- Updated every minute by the **streaming consumer** (see below)
 - Queried by FastAPI in <5ms when serving a prediction request
 
 **Feature definitions (simplified):**
@@ -455,6 +465,24 @@ crypto_features = FeatureView(
     source=file_source  # reads from MinIO parquet
 )
 ```
+
+### Streaming Consumer — Feast Online Store Updater
+
+The gap between Redpanda and the Feast online store is bridged by a dedicated **streaming consumer** service. This is a Python process (using `confluent-kafka` consumer) that:
+
+1. Subscribes to Redpanda topics (`btc-trades`, `eth-trades`, etc.)
+2. Aggregates incoming ticks into 1-minute windows
+3. Computes the subset of features that can be updated from a single candle (price returns, volume z-score, rolling momentum)
+4. Calls `feast.write_to_online_store()` to push updated features into Redis
+
+**Full feature refresh** (all 50+ features including RSI, MACD, Bollinger Bands) requires a longer historical window and is handled by the Prefect hourly batch DAG, which reads from MinIO, recomputes all features, and calls `feast.materialize_incremental()`.
+
+This means:
+- Price-based features: updated every 1 minute via streaming consumer
+- Technical indicator features: updated every hour via batch DAG
+- Sentiment features: updated every hour via batch DAG
+
+The streaming consumer runs as its own Docker Compose service (`stream-consumer`).
 
 ---
 
@@ -562,6 +590,8 @@ Optuna is a hyperparameter optimization library. Instead of manually trying diff
 - Training window length (30, 60, 90, 180 days)
 - Batch size (32, 64, 128)
 
+**Optuna budget:** `n_trials=50, timeout=3600` (1 hour max). On an RTX 5060, each TFT trial takes ~3–5 minutes, so 50 trials completes in roughly 2–4 hours without the timeout. The timeout ensures CI and scheduled retraining runs do not block indefinitely. The best trial found within the budget is used.
+
 ---
 
 ## 11. Layer 8 — Model Registry
@@ -608,6 +638,13 @@ This metadata tells us exactly what data and feature logic produced this model, 
 ### What this layer does
 It takes an incoming prediction request and returns a prediction in under 200ms by combining the online feature store, cached predictions, and the trained model.
 
+### Inference runs on CPU vs GPU
+
+The FastAPI serving container runs inference on **CPU using ONNX Runtime**. GPU is reserved for training (the `trainer` service). This is intentional:
+- ONNX Runtime on CPU achieves < 50ms per prediction for TFT at this scale
+- Avoids the complexity of sharing GPU memory between training and serving containers
+- The training container uses `deploy.resources.reservations.devices` for GPU passthrough (see Section 15)
+
 ### Request Flow for `/predict`
 
 ```
@@ -625,10 +662,31 @@ Check Redis cache
 Fetch current features from Feast online store (Redis, <5ms)
       │
       ▼
-Load ONNX model from disk (already loaded in memory on startup)
+  ┌───┴─────────────────────────────────────────────┐
+  │ COLD-START DECISION TREE                        │
+  │                                                 │
+  │ Case 1: Features found, freshness < 2h          │
+  │   → proceed to inference normally               │
+  │                                                 │
+  │ Case 2: Features missing (coin never seen)      │
+  │   → fetch last 30 candles from CoinGecko API    │
+  │   → compute features on-demand (adds ~800ms)    │
+  │   → add flag: "COLD_START_ON_DEMAND_FEATURES"  │
+  │   → proceed to inference with reduced confidence│
+  │                                                 │
+  │ Case 3: System just started, Redis empty        │
+  │   → same as Case 2 for all coins               │
+  │   → system auto-warms after first Prefect run  │
+  │                                                 │
+  │ Case 4: Features stale (TTL 2h expired)         │
+  │   → same as Case 2, add flag: "STALE_FEATURES" │
+  └─────────────────────────────────────────────────┘
       │
       ▼
-Run inference (< 50ms on CPU, <10ms on GPU)
+Load ONNX model from memory (pre-loaded at startup)
+      │
+      ▼
+Run inference (< 50ms ONNX CPU, degrades to < 900ms for cold-start)
       │
       ▼
 Compute confidence score and data quality flags
@@ -637,7 +695,7 @@ Compute confidence score and data quality flags
 Store prediction in Redis cache (TTL: 60 seconds)
       │
       ▼
-Log prediction to database (for later comparison with actuals)
+Log prediction to PostgreSQL (for later comparison with actuals)
       │
       ▼
 Return response
@@ -844,36 +902,58 @@ If a newly deployed model performs worse than expected in the first hour of prod
 ### What this layer does
 It packages all 12 services so the evaluator can run the entire system with one command: `docker-compose up`.
 
-### Services
+### Host Prerequisite: NVIDIA Container Toolkit
+
+**Before running `docker-compose up`**, the host machine must have the NVIDIA Container Toolkit installed. This is a one-time setup that allows Docker containers to access the GPU.
+
+Install on Windows (WSL2) or Linux:
+```bash
+# Ubuntu / WSL2
+distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
+curl -s -L https://nvidia.github.io/nvidia-docker/gpgkey | sudo apt-key add -
+curl -s -L https://nvidia.github.io/nvidia-docker/$distribution/nvidia-docker.list \
+  | sudo tee /etc/apt/sources.list.d/nvidia-docker.list
+sudo apt-get update && sudo apt-get install -y nvidia-container-toolkit
+sudo systemctl restart docker
+```
+
+Verify: `docker run --rm --gpus all nvidia/cuda:12.0-base nvidia-smi`
+
+If the NVIDIA Container Toolkit is not installed, the `trainer` service will fail to start. The `fastapi` service will still start and serve predictions using CPU inference — only training is blocked.
+
+### GPU Passthrough: Which Services Use the GPU
+
+Only the `trainer` service mounts the GPU. All other services run on CPU.
 
 ```yaml
 services:
-  # Data infrastructure
+  trainer:
+    # GPU passthrough — requires NVIDIA Container Toolkit on host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # All other services run on CPU — no GPU config needed
   minio:           # S3-compatible object storage
   redpanda:        # Kafka-compatible message queue
   redis:           # Online feature store + prediction cache
-
-  # Orchestration
+  stream-consumer: # Redpanda → Feast online store updater (CPU)
   prefect-server:  # Prefect UI + API
   prefect-worker:  # Executes DAGs
-
-  # Feature store
   feast:           # Feature materialization service
-
-  # Training
   mlflow:          # Experiment tracking + model registry
-
-  # Serving
-  fastapi:         # Prediction API
-
-  # Monitoring
+  fastapi:         # Prediction API — CPU ONNX inference, no GPU needed
   prometheus:      # Metrics collection
   grafana:         # Dashboards
   evidently:       # Data + model drift reports
-
-  # Supporting
   postgres:        # MLflow backend + prediction logs
 ```
+
+**Note:** The `fastapi` service runs ONNX CPU inference at < 50ms per prediction. It does not require GPU access. Sharing GPU memory between training and serving containers would increase complexity without meaningful latency improvement at this scale.
 
 ### Ports (all accessible locally)
 
@@ -889,6 +969,35 @@ services:
 ---
 
 ## 16. API Endpoints
+
+### Standard Error Envelope
+
+All endpoints return errors in this consistent shape:
+
+```json
+{
+  "error": "Human-readable description of what went wrong",
+  "code": "MACHINE_READABLE_ERROR_CODE",
+  "details": "Optional: technical detail, upstream status code, field name, etc.",
+  "request_id": "uuid-for-tracing"
+}
+```
+
+**Common error codes across all endpoints:**
+
+| HTTP Status | Code | When |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | Request body fails schema validation |
+| 404 | `SYMBOL_NOT_FOUND` | Coin symbol not recognized by CoinGecko |
+| 422 | `INSUFFICIENT_DATA` | Not enough data to compute the requested result |
+| 422 | `UNSUPPORTED_CONTENT_TYPE` | Non-HTML URL passed to `/scrape` |
+| 500 | `INTERNAL_ERROR` | Unexpected server-side failure |
+| 502 | `UPSTREAM_FETCH_FAILED` | External API (CoinGecko, RPC, etc.) returned an error |
+| 503 | `MODEL_NOT_READY` | Model has not been trained yet (first startup before training completes) |
+
+**`MODEL_NOT_READY` behaviour:** On cold start, before the first training run completes, `/predict` returns HTTP 503 with `"code": "MODEL_NOT_READY"` and `"details": "Run POST /model/train to initialize the model"`. This is explicit and actionable rather than a silent failure or a dummy prediction.
+
+---
 
 ### `POST /predict`
 Multi-horizon price prediction with quantile outputs and confidence scores.
@@ -930,7 +1039,15 @@ Real cross-coin market metrics — not dummy data.
 ---
 
 ### `POST /scrape`
-Extracts structured content from a URL — title, main text, coin mentions, publication date.
+Extracts structured content from a URL — title, main text, coin mentions, publication date, and sentiment score.
+
+**Implementation stack:**
+- **HTML parsing:** `trafilatura` — purpose-built for article extraction, handles paywalls and clutter better than BeautifulSoup
+- **Sentiment:** VADER (`nltk.sentiment.vader`) — free, no API key, calibrated for short social/news text
+- **Summarization:** TextRank extractive summarization via `sumy` — no paid API, picks the 3 most representative sentences
+- **Coin detection:** regex match against a maintained list of coin symbols and full names
+
+**Feature store integration:** The `/scrape` result is informational only — it does NOT write back into the Feast feature store automatically. The CryptoPanic batch DAG is the authoritative sentiment data source. If the caller wants to influence predictions, they should use the CryptoPanic pipeline, not `/scrape`.
 
 **Request:**
 ```json
@@ -945,10 +1062,17 @@ Extracts structured content from a URL — title, main text, coin mentions, publ
   "published_at": "2026-03-22T10:00:00Z",
   "coin_mentions": ["BTC"],
   "sentiment_score": 0.81,
+  "sentiment_label": "Bullish",
   "word_count": 843,
-  "summary": "..."
+  "summary": "Bitcoin reached a new all-time high today...",
+  "scrape_method": "trafilatura"
 }
 ```
+
+**Error cases:**
+- URL returns non-HTML (PDF, image) → HTTP 422, `"code": "UNSUPPORTED_CONTENT_TYPE"`
+- URL returns 403/404 → HTTP 502, `"code": "UPSTREAM_FETCH_FAILED"`, includes HTTP status in `details`
+- Article too short to summarize (< 100 words) → `"summary": null`, no error
 
 ---
 
@@ -960,26 +1084,53 @@ Multi-chain wallet balance lookup using public free RPC endpoints.
 { "address": "0xabc..." }
 ```
 
-**Response:**
+**Response (all chains available):**
 ```json
 {
   "address": "0xabc...",
   "chains": {
-    "ethereum": { "balance_eth": 1.432, "balance_usd": 4821.50 },
-    "theta": { "balance_theta": 500.0, "balance_usd": 212.00 }
+    "ethereum": { "balance_native": 1.432, "native_symbol": "ETH", "balance_usd": 4821.50, "status": "ok" },
+    "theta":    { "balance_native": 500.0,  "native_symbol": "THETA", "balance_usd": 212.00, "status": "ok" }
   },
-  "total_balance_usd": 5033.50
+  "total_balance_usd": 5033.50,
+  "flags": []
 }
 ```
+
+**Response (one chain unavailable):**
+```json
+{
+  "address": "0xabc...",
+  "chains": {
+    "ethereum": { "balance_native": 1.432, "native_symbol": "ETH", "balance_usd": 4821.50, "status": "ok" },
+    "theta":    { "balance_native": null, "native_symbol": "THETA", "balance_usd": null, "status": "unavailable" }
+  },
+  "total_balance_usd": 4821.50,
+  "flags": ["THETA_RPC_UNAVAILABLE"]
+}
+```
+
+The endpoint always returns HTTP 200 with a partial result. Callers can check `status` per chain and `flags` at the top level.
 
 ---
 
 ### `POST /risk`
 Multi-factor risk score combining volatility, drawdown, VaR, and sentiment.
 
+**Input contract:**
+- `symbol` (required): coin identifier used to fetch sentiment and liquidity from Feast online store
+- `data` (optional): caller-supplied price array for volatility/VaR computation. If omitted, the system fetches the last 30 days of closing prices from the feature store automatically.
+- Minimum array length if `data` is provided: **30 values**. Below this, VaR is statistically meaningless. If fewer than 30 values are supplied, the endpoint returns HTTP 422 with `"code": "INSUFFICIENT_DATA"` and a message explaining the minimum.
+- `sentiment_risk` and `liquidity_risk` are always sourced from the **Feast online store**, not from the `data` array. If the feature store has no record for the symbol (cold-start), both components fall back to `0.5` (neutral) and a `"SENTIMENT_FROM_FALLBACK"` flag is added.
+
 **Request:**
 ```json
 { "symbol": "BTC", "data": [43000, 42500, 44100, ...] }
+```
+
+**Or without data (fetches automatically):**
+```json
+{ "symbol": "BTC" }
 ```
 
 **Response:**
@@ -995,6 +1146,9 @@ Multi-factor risk score combining volatility, drawdown, VaR, and sentiment.
     "sentiment_risk": 0.21,
     "liquidity_risk": 0.15
   },
+  "data_source": "caller_supplied",
+  "data_points_used": 90,
+  "flags": [],
   "interpretation": "Moderate risk. Historical 30d volatility is within normal range. Sentiment is neutral."
 }
 ```
@@ -1025,7 +1179,7 @@ The P10/P50/P90 outputs, confidence scores, and data quality flags exist precise
 | Batch orchestration | Prefect | Modern, simple, good UI, retry logic | Free |
 | Raw storage | MinIO + Parquet | S3-compatible, self-hosted, columnar | Free |
 | Data validation | Great Expectations | De-facto standard for data quality | Free |
-| Feature engineering | Pandas + pandas-ta | Well-understood, rich indicator library | Free |
+| Feature engineering | Pandas + `ta` (ta-lib wrapper) | `pandas-ta` has breaking issues with Pandas 2.x; use `ta` library instead (pip: `ta`) or pin `pandas<2.0` | Free |
 | Feature store | Feast | Open source, point-in-time joins | Free |
 | Online store | Redis | Sub-millisecond feature lookup | Free |
 | Model (primary) | TFT via PyTorch Forecasting | State-of-the-art multi-horizon TS | Free |
@@ -1040,6 +1194,10 @@ The P10/P50/P90 outputs, confidence scores, and data quality flags exist precise
 | Infrastructure monitoring | Prometheus + Grafana | Industry standard, free | Free |
 | Infrastructure | Docker + Docker Compose | One-command startup | Free |
 | Database | PostgreSQL | MLflow backend + prediction logs | Free |
+| HTML scraping | trafilatura | Article-focused extraction, handles clutter | Free |
+| Sentiment (NLP) | VADER (nltk) | No API key, calibrated for news/social text | Free |
+| Summarization | sumy (TextRank) | Extractive, no API key, no paid model | Free |
+| Streaming consumer | confluent-kafka (Python) | Reads from Redpanda, pushes to Feast online store | Free |
 
 **Total infrastructure cost: $0.00**
 
