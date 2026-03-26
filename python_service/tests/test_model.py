@@ -51,3 +51,46 @@ def test_walk_forward_backtest_returns_metrics():
     assert "mae" in metrics
     assert "directional_accuracy" in metrics
     assert 0.0 <= metrics["directional_accuracy"] <= 1.0
+
+
+# --- Task 6: Prediction inference layer ---
+
+from model.predict import (
+    compute_confidence,
+    run_prediction,
+)
+
+
+def test_compute_confidence_returns_between_0_and_1():
+    score = compute_confidence(
+        p10=40000, p50=44000, p90=48000,
+        feature_freshness_seconds=60,
+        n_training_samples=1000,
+        ohlc_gaps=0,
+    )
+    assert 0.0 <= score <= 1.0
+
+
+def test_compute_confidence_degrades_with_stale_features():
+    fresh = compute_confidence(40000, 44000, 48000, 60, 1000, 0)
+    stale = compute_confidence(40000, 44000, 48000, 7200, 1000, 0)
+    assert fresh > stale
+
+
+def test_run_prediction_shape(tmp_path, monkeypatch):
+    """run_prediction must return P10/P50/P90 for all 3 horizons."""
+    import numpy as np
+    from model.train import train_all_horizons, save_models, FEATURE_COLS, MODEL_DIR
+    monkeypatch.setattr("model.train.MODEL_DIR", tmp_path)
+    monkeypatch.setattr("model.predict.MODEL_DIR", tmp_path)
+    df = make_df(500)
+    models = train_all_horizons(df)
+    save_models(models, "BTC")
+    features = {col: float(np.random.randn()) for col in FEATURE_COLS}
+    current_price = 43000.0
+    result = run_prediction("BTC", features, current_price)
+    assert "1h" in result
+    assert "p10" in result["1h"]
+    assert "p50" in result["1h"]
+    assert "p90" in result["1h"]
+    assert result["1h"]["p10"] < result["1h"]["p90"]
