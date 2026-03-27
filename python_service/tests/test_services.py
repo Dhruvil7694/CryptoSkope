@@ -63,3 +63,46 @@ async def test_scrape_page_rejects_non_html():
                 return_value=httpx.Response(200, content=b"%PDF-1.4", headers={"content-type": "application/pdf"})
             )
             await scrape_page("https://example.com/file.pdf")
+
+
+# ── Task 9: blockchain / risk ──────────────────────────────────────────────────
+from services.blockchain import get_balance
+from services.risk import calculate_risk
+
+
+@pytest.mark.asyncio
+async def test_blockchain_balance_invalid_address():
+    result = await get_balance("not-an-address")
+    # Should return partial result with error flag, not raise
+    assert "chains" in result
+    for chain_data in result["chains"].values():
+        assert chain_data["status"] in ("ok", "unavailable")
+
+
+@pytest.mark.asyncio
+async def test_blockchain_balance_always_returns_200_shape():
+    result = await get_balance("0x0000000000000000000000000000000000000000")
+    assert "address" in result
+    assert "chains" in result
+    assert "total_balance_usd" in result
+    assert "flags" in result
+
+
+@pytest.mark.asyncio
+async def test_risk_requires_30_points():
+    result = await calculate_risk("BTC", [100.0] * 5)
+    assert result.get("code") == "INSUFFICIENT_DATA"
+
+
+@pytest.mark.asyncio
+async def test_risk_with_sufficient_data():
+    import numpy as np
+    rng = np.random.default_rng(42)
+    prices = list(40000 + np.cumsum(rng.standard_normal(90) * 200))
+    result = await calculate_risk("BTC", prices)
+    assert "risk_score" in result
+    assert "components" in result
+    assert 0.0 <= result["risk_score"] <= 1.0
+    assert "volatility_annualised" in result["components"]
+    assert "max_drawdown_30d" in result["components"]
+    assert "value_at_risk_95" in result["components"]
