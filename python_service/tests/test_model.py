@@ -93,4 +93,6 @@ def test_run_prediction_shape(tmp_path, monkeypatch):
     assert "p10" in result["1h"]
     assert "p50" in result["1h"]
     assert "p90" in result["1h"]
+    assert "regime_familiarity" in result["1h"]
+    assert 0.0 <= result["1h"]["regime_familiarity"] <= 1.0
     assert result["1h"]["p10"] < result["1h"]["p90"]
