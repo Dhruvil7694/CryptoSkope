@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from config import SYMBOL_TO_ID
+from cache import cache_get, cache_set
 
 # ── service imports ────────────────────────────────────────────────────────────
 from services.aggregate import get_aggregate
@@ -138,10 +139,17 @@ async def predict(req: SymbolRequest):
     sym = req.symbol.upper()
     if sym not in SYMBOL_TO_ID:
         return error(404, "SYMBOL_NOT_FOUND", f"Unknown symbol: {sym}")
+
+    # Return cached result if fresh (TTL configured in config.py)
+    cache_key = f"predict:{sym}"
+    cached = await cache_get(cache_key)
+    if cached:
+        return cached
+
     try:
         predictions = await predict_price(sym)
         current_price = await get_current_price(sym)
-    except FileNotFoundError as exc:
+    except FileNotFoundError:
         return error(
             503,
             "MODEL_NOT_READY",
@@ -151,12 +159,14 @@ async def predict(req: SymbolRequest):
     except Exception as exc:
         return error(500, "INTERNAL_ERROR", "Prediction failed", str(exc))
 
-    return {
+    response = {
         "symbol": sym,
         "current_price": current_price,
         "predictions": predictions,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    await cache_set(cache_key, response)
+    return response
 
 
 @app.get("/aggregate")
